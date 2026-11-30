@@ -95,6 +95,15 @@ message carries the Postgres error; the usual cause is the network path to port
 5432, in which case switch `DATABASE_URL` to the session pooler host
 `aws-0-ap-southeast-2.pool.supabase.com:5432` and username `jatext_api`.
 
+The same endpoint reports how long the database path took from this runtime's
+side of the wire, which server-side query statistics cannot see: `handlerMs`
+(total handler wall time), `dbInitMs` (0 once the isolate already has its pool),
+and `dbPath` with `rttMs`/`rttMaxMs` (pooled round trips), `freshConnectMs`
+(a brand-new connection, TLS handshake included), `address` (the family the
+socket actually dialled), `peer` (the endpoint's certificate) and `pool`
+(connections open, idle and waiting). When messages feel slow while the
+server-side queries are fast, those numbers are where the time is going.
+
 ## The APK download
 
 A signed release APK is about 50 MB and **Pages refuses any single asset over

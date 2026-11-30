@@ -9788,12 +9788,112 @@ var init_oauth_google = __esm({
   }
 });
 
+// server/dbPathProbe.js
+function round2(value) {
+  return Math.round(value * 100) / 100;
+}
+function errorMessage(err) {
+  return err instanceof Error ? err.message : String(err);
+}
+function defaultSleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+async function probeDbPath(db, options = {}) {
+  const {
+    url = "",
+    mode = "",
+    poolMax = null,
+    loadPgFn = loadPg,
+    buildConfig = buildPoolConfig,
+    sleepFn = defaultSleep,
+    now = () => performance.now()
+  } = options;
+  const startedAt = now();
+  const out = {};
+  const samples = [];
+  for (let i = 0; i < SAMPLE_COUNT; i += 1) {
+    if (i > 0) await sleepFn(SAMPLE_GAP_MS);
+    try {
+      const sampleStartedAt = now();
+      await db.execute("SELECT 1 AS ok");
+      samples.push(round2(now() - sampleStartedAt));
+    } catch (err) {
+      out.rttError = errorMessage(err);
+      break;
+    }
+  }
+  if (samples.length > 0) {
+    const sorted = [...samples].sort((a, b) => a - b);
+    out.rttMs = sorted[Math.floor(sorted.length / 2)];
+    out.rttMaxMs = sorted[sorted.length - 1];
+  }
+  const pool = db.pool;
+  if (pool && typeof pool.totalCount === "number") {
+    out.pool = {
+      total: pool.totalCount,
+      idle: pool.idleCount,
+      waiting: pool.waitingCount,
+      max: poolMax
+    };
+  }
+  if (url && mode === "postgres") {
+    try {
+      const poolConfig = buildConfig(url);
+      const pg = await loadPgFn();
+      const client = new pg.Client({
+        connectionString: poolConfig.connectionString,
+        ssl: poolConfig.ssl,
+        connectionTimeoutMillis: 1e4
+      });
+      try {
+        const connectStartedAt = now();
+        await client.connect();
+        const connectedAt = now();
+        await client.query("SELECT 1 AS ok");
+        const queriedAt = now();
+        out.freshConnectMs = round2(connectedAt - connectStartedAt);
+        out.freshRttMs = round2(queriedAt - connectedAt);
+        const stream = client.connection?.stream || client.connection;
+        const certificate = typeof stream?.getPeerCertificate === "function" ? stream.getPeerCertificate() : null;
+        if (certificate?.subject) {
+          out.peer = {
+            subject: certificate.subject.CN || null,
+            issuer: certificate.issuer?.CN || null,
+            validTo: certificate.valid_to || null
+          };
+        }
+        out.address = {
+          address: stream?.remoteAddress || null,
+          family: stream?.remoteFamily || null
+        };
+      } finally {
+        await client.end().catch(() => void 0);
+      }
+    } catch (err) {
+      out.connectError = errorMessage(err);
+    }
+  }
+  out.probeMs = round2(now() - startedAt);
+  return out;
+}
+var SAMPLE_COUNT, SAMPLE_GAP_MS;
+var init_dbPathProbe = __esm({
+  "server/dbPathProbe.js"() {
+    init_postgresAdapter();
+    SAMPLE_COUNT = 5;
+    SAMPLE_GAP_MS = 60;
+  }
+});
+
 // api/auth-status.js
 var auth_status_exports = {};
 __export(auth_status_exports, {
   default: () => handler4
 });
 async function handler4(req, res) {
+  const startedAt = Date.now();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Cache-Control", "no-store");
   if (req.method === "OPTIONS") {
@@ -9814,9 +9914,13 @@ async function handler4(req, res) {
   let dbConnected = false;
   let userCount = null;
   let dbError = null;
+  let db = null;
+  let dbInitMs = null;
   if (cfg.configured) {
     try {
-      const db = await getDb();
+      const initStartedAt = Date.now();
+      db = await getDb();
+      dbInitMs = Date.now() - initStartedAt;
       const countRes = await db.execute(`SELECT COUNT(*) AS cnt FROM users`);
       dbConnected = true;
       userCount = Number(countRes.rows[0]?.cnt ?? 0);
@@ -9825,6 +9929,18 @@ async function handler4(req, res) {
     }
   } else {
     dbError = "Missing DATABASE_URL (PostgreSQL) or POSTGRES_BRIDGE_URL + POSTGRES_BRIDGE_SECRET in Environment Variables.";
+  }
+  let dbPath = null;
+  if (dbConnected && db) {
+    try {
+      dbPath = await probeDbPath(db, {
+        url: cfg.url || "",
+        mode: cfg.mode || "",
+        poolMax: Math.max(2, Number(process.env.PG_POOL_MAX || 20))
+      });
+    } catch (err) {
+      dbPath = { error: err instanceof Error ? err.message : String(err) };
+    }
   }
   let dbHost = null;
   if (cfg.url) {
@@ -9857,6 +9973,13 @@ async function handler4(req, res) {
     emailSenderReason: emailSenderConfig().enabled ? "" : emailSenderConfig().reason,
     mediaStorage: storage.enabled ? "supabase" : "database",
     mediaBucket: storage.enabled ? storage.bucket : null,
+    // Wall time of this whole handler, so a caller can subtract it from the
+    // round trip they measured and keep the proxy legs separate.
+    handlerMs: Date.now() - startedAt,
+    // 0 when this isolate already had its pool; anything larger is the schema
+    // init and pool construction a cold isolate pays before the first query.
+    ...dbInitMs !== null ? { dbInitMs } : {},
+    ...dbPath ? { dbPath } : {},
     ...dbError ? { error: dbError } : {}
   });
 }
@@ -9866,6 +9989,7 @@ var init_auth_status = __esm({
     init_emailSender();
     init_supabaseStorage();
     init_rateLimiter();
+    init_dbPathProbe();
   }
 });
 

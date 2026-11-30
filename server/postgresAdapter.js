@@ -232,7 +232,7 @@ function normalizeStatementInput(stmtOrSql) {
   };
 }
 
-function buildPoolConfig(rawUrl) {
+export function buildPoolConfig(rawUrl) {
   let connectionString = String(rawUrl || "").trim();
   let ssl = false;
 
