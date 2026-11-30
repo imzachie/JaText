@@ -27,6 +27,35 @@ function apiOrigin(env) {
 }
 
 /**
+ * The region the function executes in. The database lives in Sydney
+ * (ap-southeast-2) while a function left to itself runs in the region nearest
+ * the caller, so every query paid the ocean crossing: measured on
+ * /api/auth-status, one pooled round trip cost ~198ms from the automatic
+ * region and ~1.6ms once the request asked for Sydney, with a fresh
+ * connection dropping from 1.4s to 19ms. Any client-supplied x-region is
+ * dropped first, so the pin cannot be argued with from the outside. Set
+ * JATEXT_FUNCTION_REGION to `auto` in Pages to fall back to automatic
+ * selection, which is also the lever for a Sydney outage: a request that names
+ * a region explicitly is never re-routed to another one.
+ */
+const DEFAULT_FUNCTION_REGION = "ap-southeast-2";
+
+function functionRegion(env) {
+  const raw = String(env.JATEXT_FUNCTION_REGION ?? DEFAULT_FUNCTION_REGION).trim();
+  return raw && raw.toLowerCase() !== "auto" ? raw : "";
+}
+
+function upstreamHeaders(request, env) {
+  const headers = forwardHeaders(request);
+  headers.delete("x-region");
+  const region = functionRegion(env);
+  if (region) {
+    headers.set("x-region", region);
+  }
+  return headers;
+}
+
+/**
  * Hop-by-hop headers must not be replayed upstream, and Cloudflare's own
  * client hints confuse some hosts. Content-Length is dropped because the body
  * is streamed, which is the whole point of this file.
@@ -74,7 +103,7 @@ export async function onRequest(context) {
     const upstreamResponse = await fetch(
       new Request(upstream, {
         method: request.method,
-        headers: forwardHeaders(request),
+        headers: upstreamHeaders(request, env),
         body: isBodyless ? undefined : request.body,
         duplex: isBodyless ? undefined : "half",
         redirect: "manual",

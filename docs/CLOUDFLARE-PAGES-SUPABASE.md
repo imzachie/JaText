@@ -43,7 +43,13 @@ Supabase Postgres  (db.nroosqwxyhkavdokxahn.supabase.co:5432)
 | Pages build | Cloudflare | framework **React (Vite)**, build `npm run build`, output `dist` |
 
 The frontend needs **no environment variables**. `JATEXT_API_ORIGIN` exists only to
-point the same build at a different backend.
+point the same build at a different backend. `JATEXT_FUNCTION_REGION` is the one
+Pages variable worth knowing: the proxy pins every request to `ap-southeast-2`
+(the database's region) because a function left to itself runs nearest the
+caller, and each query then pays the crossing (~198ms a round trip from the
+automatic region, ~1.6ms from Sydney, measured on `/api/auth-status`). Set it to
+`auto` to drop the pin, which is also the move during a Sydney outage: a request
+that names a region explicitly is never re-routed.
 
 ## The one step left: let CI publish the function
 
