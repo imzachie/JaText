@@ -7,8 +7,10 @@ import {
 import { emailSenderConfig } from "../server/emailSender.js";
 import { supabaseStorageConfig } from "../server/supabaseStorage.js";
 import { enforceHttpRateLimit } from "../server/rateLimiter.js";
+import { probeDbPath } from "../server/dbPathProbe.js";
 
 export default async function handler(req, res) {
+  const startedAt = Date.now();
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Cache-Control", "no-store");
   if (req.method === "OPTIONS") {
@@ -43,10 +45,14 @@ export default async function handler(req, res) {
   let dbConnected = false;
   let userCount = null;
   let dbError = null;
+  let db = null;
+  let dbInitMs = null;
 
   if (cfg.configured) {
     try {
-      const db = await getDb();
+      const initStartedAt = Date.now();
+      db = await getDb();
+      dbInitMs = Date.now() - initStartedAt;
       const countRes = await db.execute(`SELECT COUNT(*) AS cnt FROM users`);
       dbConnected = true;
       userCount = Number(countRes.rows[0]?.cnt ?? 0);
@@ -56,6 +62,23 @@ export default async function handler(req, res) {
   } else {
     dbError =
       "Missing DATABASE_URL (PostgreSQL) or POSTGRES_BRIDGE_URL + POSTGRES_BRIDGE_SECRET in Environment Variables.";
+  }
+
+  // The database path, timed from this runtime's side of the wire. Server-side
+  // query statistics cannot see it, and it is what a "everything feels slow"
+  // report usually turns out to be. Each leg is caught inside the probe, so a
+  // broken path still yields a status page with the legs it did learn.
+  let dbPath = null;
+  if (dbConnected && db) {
+    try {
+      dbPath = await probeDbPath(db, {
+        url: cfg.url || "",
+        mode: cfg.mode || "",
+        poolMax: Math.max(2, Number(process.env.PG_POOL_MAX || 20)),
+      });
+    } catch (err) {
+      dbPath = { error: err instanceof Error ? err.message : String(err) };
+    }
   }
 
   let dbHost = null;
@@ -92,6 +115,13 @@ export default async function handler(req, res) {
     emailSenderReason: emailSenderConfig().enabled ? "" : emailSenderConfig().reason,
     mediaStorage: storage.enabled ? "supabase" : "database",
     mediaBucket: storage.enabled ? storage.bucket : null,
+    // Wall time of this whole handler, so a caller can subtract it from the
+    // round trip they measured and keep the proxy legs separate.
+    handlerMs: Date.now() - startedAt,
+    // 0 when this isolate already had its pool; anything larger is the schema
+    // init and pool construction a cold isolate pays before the first query.
+    ...(dbInitMs !== null ? { dbInitMs } : {}),
+    ...(dbPath ? { dbPath } : {}),
     ...(dbError ? { error: dbError } : {}),
   });
 }
